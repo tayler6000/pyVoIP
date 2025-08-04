@@ -4,7 +4,6 @@ from pyVoIP.types import URI_HEADER
 from pyVoIP.SIP.error import SIPParseError
 import pyVoIP
 
-
 # Compacts defined in RFC 3261 Section 7.3.3 and 20
 COMPACT_KEY = {
     "i": "Call-ID",
@@ -21,17 +20,17 @@ COMPACT_KEY = {
 
 
 def parse_raw_headers(raw_headers: List[bytes]) -> Dict[str, Any]:
-    headers: Dict[str, Any] = {"Via": []}
-    # Only use first occurance of VIA header field;
+    headers: Dict[str, Any] = {"Via": [], "v": []}
+    # Only use first occurrence of VIA header field;
     # got second VIA from Kamailio running in DOCKER
     # According to RFC 3261 these messages should be
     # discarded in a response
     for x in raw_headers:
-        i = str(x, "utf8").split(": ")
-        if i[0] == "Via":
-            headers["Via"].append(i[1])
-        if i[0] not in headers.keys():
-            headers[i[0]] = i[1]
+        key, value = str(x, "utf8").split(": ")
+        if key == "Via" or key == "v":
+            headers[key].append(value)
+        if key not in headers.keys():
+            headers[key] = value
 
     parsed_headers: Dict[str, Any] = {}
     for key, val in headers.items():
