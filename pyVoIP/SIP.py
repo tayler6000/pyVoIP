@@ -1562,7 +1562,7 @@ class SIPClient:
         ackMessage += "Max-Forwards: 70\r\n"
         ackMessage += (
             f"To: {request.headers['To']['raw']};tag="
-            + f"{self.gen_tag()}\r\n"
+            + f"{request.headers['To']['tag']}\r\n"
         )
         ackMessage += f"From: {request.headers['From']['raw']};tag={tag}\r\n"
         ackMessage += f"Call-ID: {request.headers['Call-ID']}\r\n"
