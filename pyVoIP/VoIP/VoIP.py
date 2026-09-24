@@ -51,7 +51,7 @@ class VoIPCall:
         session_id: int,
         myIP: str,
         ms: Optional[Dict[int, RTP.PayloadType]] = None,
-        sendmode="sendonly",
+        sendmode= RTP.TransmitType.SENDONLY,
     ):
         self.state = callstate
         self.phone = phone
@@ -62,7 +62,7 @@ class VoIPCall:
         self.myIP = myIP
         self.rtpPortHigh = self.phone.rtpPortHigh
         self.rtpPortLow = self.phone.rtpPortLow
-        self.sendmode = sendmode
+        self.sendmode : RTP.TransmitType = sendmode
 
         self.dtmfLock = Lock()
         self.dtmf = io.StringIO()
@@ -255,6 +255,17 @@ class VoIPCall:
             packet = self.dtmf.read(length)
             return packet
 
+    def send_dtmf(self, digit: str, duration: int = 160, volume: int = 10) -> None:
+        """Send an RFC 2833 DTMF digit on all RTP clients for this call.
+
+        Args:
+            digit: The DTMF digit to send ('0'-'9', '*', '#', 'A'-'D').
+            duration: Duration in timestamp units (default 160 = 20ms at 8kHz).
+            volume: DTMF volume level 0-63 (default 10).
+        """
+        for client in self.RTPClients:
+            client.send_dtmf(digit, duration=duration, volume=volume)
+
     def genMs(self) -> Dict[int, Dict[int, RTP.PayloadType]]:
         warnings.warn(
             "genMs is deprecated due to PEP8 compliance. "
@@ -445,6 +456,11 @@ class VoIPCall:
         for x in self.RTPClients:
             x.write(data)
 
+    def is_speaking(self) -> bool:
+        for x in self.RTPClients:
+            return x.is_speaking()
+        return False
+
     def readAudio(self, length=160, blocking=True) -> bytes:
         warnings.warn(
             "readAudio is deprecated due to PEP8 compliance. "
@@ -500,8 +516,8 @@ class VoIPPhone:
         self._status = PhoneStatus.INACTIVE
 
         # "recvonly", "sendrecv", "sendonly", "inactive"
-        self.sendmode = "sendrecv"
-        self.recvmode = "sendrecv"
+        self.sendmode = RTP.TransmitType.SENDRECV
+        self.recvmode = RTP.TransmitType.SENDRECV
 
         self.calls: Dict[str, VoIPCall] = {}
         self.threads: List[Timer] = []
@@ -521,7 +537,7 @@ class VoIPPhone:
 
     def callback(self, request: SIP.SIPMessage) -> None:
         # debug("Callback: "+request.summary())
-        if request.type == pyVoIP.SIP.SIPMessageType.MESSAGE:
+        if request.type == pyVoIP.SIP.SIPMessageType.MESSAGE: # leave this as is prefix pyVoIP required. 
             # debug("This is a message")
             if request.method == "INVITE":
                 self._callback_MSG_Invite(request)

@@ -10,11 +10,11 @@ import threading
 import time
 import warnings
 
-
 __all__ = [
     "add_bytes",
     "byte_to_bits",
     "DynamicPayloadType",
+    "DTMFEvent",
     "PayloadType",
     "RTPParseError",
     "RTPProtocol",
@@ -154,6 +154,111 @@ class PayloadType(Enum):
     UNKNOWN = "UNKNOWN", 0, 0, "UNKNOWN CODEC"
 
 
+class DTMFEvent:
+    """Represents an RFC 2833 DTMF event for out-of-band DTMF transmission.
+
+    RFC 2833 defines the format for carrying DTMF digits and other
+    telephony events in RTP packets. Each DTMF event is sent as a
+    4-byte payload within an RTP packet using the telephone-event
+    payload type.
+
+    Payload format (4 bytes):
+        byte 0: event number (0-15 for DTMF digits)
+        byte 1: bit 0 = end bit, bit 1 = reserved (0),
+                bits 2-7 = volume (0-63, typically 10)
+        bytes 2-3: duration in timestamp units (big-endian)
+
+    The sender should:
+        1. Send the first packet with the marker bit set.
+        2. Send subsequent packets with the end bit cleared,
+           updating the duration.
+        3. After the key is released, send the final packet with
+           the end bit set and the final duration.
+        4. Repeat the final packet 2 more times for redundancy
+           (per RFC 2833 section 3.6).
+    """
+
+    # Map DTMF characters to RFC 2833 event numbers
+    DTMF_MAP = {
+        "0": 0, "1": 1, "2": 2, "3": 3,
+        "4": 4, "5": 5, "6": 6, "7": 7,
+        "8": 8, "9": 9, "*": 10, "#": 11,
+        "A": 12, "B": 13, "C": 14, "D": 15,
+    }
+
+    # Reverse map for decoding
+    DTMF_REVERSE_MAP = {v: k for k, v in DTMF_MAP.items()}
+
+    def __init__(self, digit: str, volume: int = 10):
+        """Initialize a DTMF event.
+
+        Args:
+            digit: The DTMF digit character ('0'-'9', '*', '#', 'A'-'D').
+            volume: The DTMF volume level (0-63, default 10).
+                     0 means silence, higher values are louder.
+
+        Raises:
+            ValueError: If the digit is not a valid DTMF character
+                        or volume is out of range.
+        """
+        digit = digit.upper()
+        if digit not in self.DTMF_MAP:
+            raise ValueError(
+                f"Invalid DTMF digit: '{digit}'. "
+                f"Must be one of: 0-9, *, #, A-D"
+            )
+        if not 0 <= volume <= 63:
+            raise ValueError(
+                f"Invalid DTMF volume: {volume}. Must be 0-63."
+            )
+        self.event = self.DTMF_MAP[digit]
+        self.volume = volume
+        self.digit = digit
+
+    def to_bytes(self, end: bool, duration: int) -> bytes:
+        """Serialize the DTMF event to a 4-byte RFC 2833 payload.
+
+        Args:
+            end: Whether the end bit should be set.
+            duration: The event duration in timestamp units.
+
+        Returns:
+            4-byte payload for the RTP packet.
+        """
+        byte0 = self.event
+        byte1 = (0x80 if end else 0x00) | (self.volume & 0x3F)
+        byte2 = (duration >> 8) & 0xFF
+        byte3 = duration & 0xFF
+        return bytes([byte0, byte1, byte2, byte3])
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "tuple[DTMFEvent, bool, int]":
+        """Deserialize a 4-byte RFC 2833 payload.
+
+        Args:
+            data: 4-byte DTMF event payload.
+
+        Returns:
+            Tuple of (DTMFEvent, end_bit, duration).
+
+        Raises:
+            ValueError: If the event number is not a valid DTMF event.
+        """
+        if len(data) < 4:
+            raise ValueError("DTMF event payload must be at least 4 bytes")
+        event_num = data[0]
+        end = bool(data[1] & 0x80)
+        volume = data[1] & 0x3F
+        duration = (data[2] << 8) | data[3]
+        if event_num not in cls.DTMF_REVERSE_MAP:
+            raise ValueError(
+                f"Invalid DTMF event number: {event_num}"
+            )
+        digit = cls.DTMF_REVERSE_MAP[event_num]
+        event = cls(digit, volume)
+        return event, end, duration
+
+
 class RTPPacketManager:
     def __init__(self):
         self.offset = 4294967296
@@ -165,6 +270,10 @@ class RTPPacketManager:
         self.bufferLock = threading.Lock()
         self.log = {}
         self.rebuilding = False
+        self.need_padding = False
+
+    def is_speaking(self) -> bool:
+        return not self.need_padding
 
     def read(self, length: int = 160) -> bytes:
         # This acts functionally as a lock while the buffer is being rebuilt.
@@ -172,7 +281,8 @@ class RTPPacketManager:
             time.sleep(0.01)
         with self.bufferLock:
             packet = self.buffer.read(length)
-            if len(packet) < length:
+            self.need_padding = (len(packet) < length)
+            if self.need_padding:
                 packet = packet + (b"\x80" * (length - len(packet)))
         return packet
 
@@ -351,16 +461,23 @@ class RTPClient:
 
     def stop(self) -> None:
         self.NSD = False
-        self.sin.close()
-        self.sout.close()
+        if hasattr(self, "sin"):
+            self.sin.close()
+        if hasattr(self, "sout"):
+            self.sout.close()
+
+    def is_speaking(self) -> bool:
+        return self.pmout.is_speaking()
 
     def read(self, length: int = 160, blocking: bool = True) -> bytes:
         if not blocking:
             return self.pmin.read(length)
         packet = self.pmin.read(length)
-        while packet == (b"\x80" * length) and self.NSD:
+        wait_count = 0
+        while packet == (b"\x80" * length) and self.NSD and wait_count < 3:
             time.sleep(0.01)
             packet = self.pmin.read(length)
+            wait_count += 1
         return packet
 
     def write(self, data: bytes) -> None:
@@ -564,3 +681,174 @@ class RTPClient:
         if packet.marker:
             if self.dtmf is not None:
                 self.dtmf(event)
+
+    def send_dtmf(self, digit: str, duration: int = 160, volume: int = 10) -> None:
+        """Send an RFC 2833 DTMF event via RTP.
+
+        This method constructs and transmits DTMF packets according to
+        RFC 2833. The transmission follows the recommended pattern:
+        1. First packet with the RTP marker bit set (start of event).
+        2. Intermediate packets with increasing duration (event in progress).
+        3. Final packet with the end bit set.
+        4. Two redundant retransmissions of the final packet for reliability.
+
+        Args:
+            digit: The DTMF digit to send ('0'-'9', '*', '#', 'A'-'D').
+            duration: The total duration of the DTMF tone in timestamp
+                      units. Default is 160 (20ms at 8000Hz clock rate).
+                      Minimum is 160 per RFC 4733.
+            volume: The DTMF volume level (0-63). Default is 10.
+
+        Raises:
+            RTPParseError: If telephone-event payload type is not negotiated
+                           in the SDP (no dynamic payload type for EVENT).
+            ValueError: If the digit is not a valid DTMF character.
+        """
+        # Find the dynamic payload type number for telephone-event
+        dtmf_pt = None
+        for pt_num, pt_type in self.assoc.items():
+            if pt_type == PayloadType.EVENT:
+                dtmf_pt = pt_num
+                break
+
+        if dtmf_pt is None:
+            raise RTPParseError(
+                "Cannot send DTMF: telephone-event payload type "
+                "not negotiated in SDP"
+            )
+
+        event = DTMFEvent(digit, volume)
+
+        # Per RFC 2833/4733, the minimum event duration is 160 timestamp
+        # units (20ms at 8000Hz). Shorter durations are clamped.
+        if duration < 160:
+            duration = 160
+
+        # Calculate the packet interval based on the audio clock rate.
+        # telephone-event uses the same clock rate as the audio codec
+        # (typically 8000Hz). We send packets every ~20ms (160 timestamp
+        # units at 8000Hz).
+        packet_interval_ts = 160  # timestamp units between packets
+        # Number of intermediate packets (not counting first and last)
+        num_intermediate = max(0, (duration // packet_interval_ts) - 1)
+
+        # Save current sequence/timestamp state so we can restore after
+        # DTMF burst. DTMF packets use their own sequence numbering
+        # interleaved with audio, but we need to advance the counters.
+        seq = self.outSequence
+        ts = self.outTimestamp
+
+        # --- Packet 1: Start of event (marker bit = 1) ---
+        payload = event.to_bytes(end=False, duration=packet_interval_ts)
+        packet = self._build_rtp_packet(
+            payload=payload,
+            payload_type=dtmf_pt,
+            marker=True,
+            sequence=seq,
+            timestamp=ts,
+        )
+        self._send_rtp_packet(packet)
+        seq += 1
+
+        # --- Intermediate packets: event in progress ---
+        current_duration = packet_interval_ts
+        for _ in range(num_intermediate):
+            current_duration += packet_interval_ts
+            payload = event.to_bytes(end=False, duration=current_duration)
+            packet = self._build_rtp_packet(
+                payload=payload,
+                payload_type=dtmf_pt,
+                marker=False,
+                sequence=seq,
+                timestamp=ts,
+            )
+            self._send_rtp_packet(packet)
+            seq += 1
+            # Sleep for the packet interval to pace transmission
+            delay = packet_interval_ts / PayloadType.EVENT.rate
+            time.sleep(delay)
+
+        # --- Final packet: end bit set ---
+        final_duration = max(current_duration + packet_interval_ts, duration)
+        payload = event.to_bytes(end=True, duration=final_duration)
+        packet = self._build_rtp_packet(
+            payload=payload,
+            payload_type=dtmf_pt,
+            marker=False,
+            sequence=seq,
+            timestamp=ts,
+        )
+        self._send_rtp_packet(packet)
+        seq += 1
+
+        # --- Retransmit final packet 2 more times for redundancy ---
+        # (RFC 2833 section 3.6 recommends 3 total transmissions of
+        # the final packet)
+        for _ in range(2):
+            payload = event.to_bytes(end=True, duration=final_duration)
+            packet = self._build_rtp_packet(
+                payload=payload,
+                payload_type=dtmf_pt,
+                marker=False,
+                sequence=seq,
+                timestamp=ts,
+            )
+            self._send_rtp_packet(packet)
+            seq += 1
+            delay = packet_interval_ts / PayloadType.EVENT.rate
+            time.sleep(delay)
+
+        # Update the sequence counter so subsequent audio packets
+        # continue from where DTMF left off
+        self.outSequence = seq
+        # Timestamp does NOT advance for DTMF events per RFC 2833;
+        # the next audio packet should use the same base timestamp
+        # since DTMF replaces audio for that period. However, we
+        # advance by the total DTMF duration so audio resumes after.
+        self.outTimestamp = ts + final_duration
+
+    def _build_rtp_packet(
+        self,
+        payload: bytes,
+        payload_type: int,
+        marker: bool,
+        sequence: int,
+        timestamp: int,
+    ) -> bytes:
+        """Build a raw RTP packet from components.
+
+        Args:
+            payload: The RTP payload bytes.
+            payload_type: The numeric payload type.
+            marker: Whether the marker bit should be set.
+            sequence: The sequence number.
+            timestamp: The timestamp.
+
+        Returns:
+            The complete RTP packet as bytes.
+        """
+        # Version 2, no padding, no extension, CC=0
+        byte0 = 0x80
+        # Marker bit in bit 7, payload type in bits 0-6
+        byte1 = (0x80 if marker else 0x00) | (payload_type & 0x7F)
+        packet = bytes([byte0, byte1])
+        packet += sequence.to_bytes(2, byteorder="big")
+        packet += timestamp.to_bytes(4, byteorder="big")
+        packet += self.outSSRC.to_bytes(4, byteorder="big")
+        packet += payload
+        return packet
+
+    def _send_rtp_packet(self, packet: bytes) -> None:
+        """Send a raw RTP packet to the remote endpoint.
+
+        Args:
+            packet: The complete RTP packet bytes to send.
+        """
+        try:
+            self.sout.sendto(packet, (self.outIP, self.outPort))
+        except OSError:
+            warnings.warn(
+                "RTP DTMF Packet failed to send!",
+                RuntimeWarning,
+                stacklevel=2,
+            )
