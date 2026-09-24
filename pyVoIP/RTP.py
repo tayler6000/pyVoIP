@@ -270,6 +270,10 @@ class RTPPacketManager:
         self.bufferLock = threading.Lock()
         self.log = {}
         self.rebuilding = False
+        self.need_padding = False
+
+    def is_speaking(self) -> bool:
+        return not self.need_padding
 
     def read(self, length: int = 160) -> bytes:
         # This acts functionally as a lock while the buffer is being rebuilt.
@@ -277,7 +281,8 @@ class RTPPacketManager:
             time.sleep(0.01)
         with self.bufferLock:
             packet = self.buffer.read(length)
-            if len(packet) < length:
+            self.need_padding = (len(packet) < length)
+            if self.need_padding:
                 packet = packet + (b"\x80" * (length - len(packet)))
         return packet
 
@@ -460,6 +465,9 @@ class RTPClient:
             self.sin.close()
         if hasattr(self, "sout"):
             self.sout.close()
+
+    def is_speaking(self) -> bool:
+        return self.pmout.is_speaking()
 
     def read(self, length: int = 160, blocking: bool = True) -> bytes:
         if not blocking:

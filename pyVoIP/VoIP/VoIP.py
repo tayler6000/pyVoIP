@@ -456,6 +456,11 @@ class VoIPCall:
         for x in self.RTPClients:
             x.write(data)
 
+    def is_speaking(self) -> bool:
+        for x in self.RTPClients:
+            return x.is_speaking()
+        return False
+
     def readAudio(self, length=160, blocking=True) -> bytes:
         warnings.warn(
             "readAudio is deprecated due to PEP8 compliance. "
