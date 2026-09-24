@@ -621,7 +621,7 @@ class SIPMessage:
                     d = data.split(":")
                     self.body[header] = {"method": d[0], "key": d[1]}
                 else:
-                    self.body[header] = {"method": d}
+                    self.body[header] = {"method": data}
             elif header == "m":
                 # SDP 5.14 Media Descriptions
                 # m=<media> <port>/<number of ports> <proto> <fmt> ...
@@ -646,7 +646,7 @@ class SIPMessage:
                         "type": d[0],
                         "port": int(port),
                         "port_count": count,
-                        "protocol": pyVoIP.RTP.RTPProtocol(d[2]),
+                        "protocol": pyVoIP.RTP.RTPProtocol(d[2]), # leave this as is prefix pyVoIP required. 
                         "methods": methods,
                         "attributes": {},
                     }
@@ -711,7 +711,7 @@ class SIPMessage:
                         or attribute == "inactive"
                     ):
                         self.body["a"]["transmit_type"] = (
-                            pyVoIP.RTP.TransmitType(attribute)
+                            pyVoIP.RTP.TransmitType(attribute)  # leave this as is prefix pyVoIP required.
                         )  # noqa: E501
             else:
                 self.body[header] = data
@@ -908,9 +908,10 @@ class SIPClient:
                 pass
             else:
                 debug(
-                    "TODO: Add 500 Error on Receiving SIP Response:\r\n"
-                    + message.summary(),
-                    "TODO: Add 500 Error on Receiving SIP Response",
+                    '',
+                    "TODO: vvv Add 500 Error on Receiving SIP Response:\r\n"
+                    + message.summary()
+                    + "TODO: ^^^ Add 500 Error on Receiving SIP Response",
                 )
             self.s.setblocking(True)
             return
@@ -945,6 +946,9 @@ class SIPClient:
         elif message.method == "CANCEL":
             # TODO: If callCallback is None, the call doesn't exist, 481
             self.callCallback(message)  # type: ignore
+            response = self.gen_ok(message)
+            self.out.sendto(response.encode("utf8"), (self.server, self.port))
+        elif message.method == "OPTIONS":
             response = self.gen_ok(message)
             self.out.sendto(response.encode("utf8"), (self.server, self.port))
         else:
@@ -1637,13 +1641,13 @@ class SIPClient:
                 + "algorithm=MD5\r\n"
             )
 
-            hexindex = (
-                -5
-            )  # increment the hex digit at this position to get a slightly different branch id
-            hexdigit = (int(branch[hexindex], 16) + 1) & 15
-            branch = (
-                branch[0:hexindex] + f"{hexdigit:x}" + branch[hexindex + 1 :]
-            )
+            # hexindex = (
+            #     -5
+            # )  # increment the hex digit at this position to get a slightly different branch id
+            # hexdigit = (int(branch[hexindex], 16) + 1) & 15
+            # branch = (
+            #     branch[0:hexindex] + f"{hexdigit:x}" + branch[hexindex + 1 :]
+            # )
 
             invite = self.gen_invite(
                 number, str(sess_id), ms, sendtype, branch, call_id
@@ -1750,7 +1754,8 @@ class SIPClient:
             if self.registerFailures >= pyVoIP.REGISTER_FAILURE_THRESHOLD:
                 debug("Too many registration failures, stopping.")
                 self.stop()
-                self.fatalCallback()
+                if hasattr(self, "fatalCallback"):
+                    self.fatalCallback()
                 return False
             self.__start_register_timer()
 
@@ -1760,12 +1765,14 @@ class SIPClient:
             self.registerFailures += 1
             if self.registerFailures >= pyVoIP.REGISTER_FAILURE_THRESHOLD:
                 self.stop()
-                self.fatalCallback()
+                if hasattr(self, "fatalCallback"):
+                    self.fatalCallback()
                 return False
             if isinstance(e, RetryRequiredError):
                 time.sleep(5)
                 return self.register()
             self.__start_register_timer(delay=0)
+        return False
 
     def __start_register_timer(self, delay: Optional[int] = None):
         if delay is None:
